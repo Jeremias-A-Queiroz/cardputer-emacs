@@ -1,0 +1,83 @@
+* DOCUMENTO DE ARQUITETURA E ROADMAP: MICRO-EMACS PARA ULISP-CARDPUTER
+
+** 1. OBJETIVO DO PROJETO
+Implementar um editor de texto residente (estilo Emacs) no firmware =ulisp-cardputer.ino= para o hardware M5Stack Cardputer (ESP32-S3). O sistema deve fornecer edição local de buffers múltiplos, avaliação de código S-expression sob demanda (Zero-Copy Eval), mantendo estritamente a compatibilidade com todas as funcionalidades legadas do uLisp (REPL via Serial USB, pilha TCP/WiFi, SD Card e realce de sintaxe).
+
+** 2. PRINCÍPIOS ARQUITETURAIS
+1. *Separação de Memória (Dual-Memory):* O workspace do Lisp (=22250= células, alocadas no =Workspace=) não será utilizado para armazenar texto livre do editor. Buffers de texto serão alocados dinamicamente na SRAM/PSRAM via C++ usando a estrutura de /Gap Buffer/.
+2. *Preservação do Legado:* A comunicação Serial USB continuará operando normalmente. A pilha de rede, funções gráficas nativas e o sistema de I/O por streams (=gfun_t= e =pfun_t=) permanecerão inalterados no core do Lisp.
+3. *Inversão de Controle UI:* O loop de captura de teclado atual (=gserial=) será refatorado para alimentar uma máquina de estados do editor local, em vez de bloquear a thread principal aguardando caracteres de forma síncrona.
+
+** 3. ESCOPO DO PRODUTO MÍNIMO VIÁVEL (MVP)
+
+*** 3.1. Funcionalidades Incluídas no MVP
+- *Sistema de Buffers Nativos:* Instanciação de dois buffers C++ padrão ao ligar o dispositivo: =*scratch*= (para edição livre) e =*REPL*= (comportamento padrão Lisp/log).
+- *Interface de Usuário (UI):*
+  * Divisão da tela (240x135) em três áreas: Janela de Buffer (linhas 0 a N-3), Modeline (linha N-2, cores invertidas com informações de =Freespace= e nome do buffer) e Minibuffer (linha N-1).
+- *Máquina de Estados de Teclado (Keymap):* Captura de modificadores físicos (=CTRL=, =OPT=) do M5Cardputer. Suporte a atalhos de navegação e comandos compostos (ex: =C-x b=).
+- *Integração Lisp (Bridge):* Comando de avaliação local (=C-x C-e= ou similar) que executa a S-expression imediatamente anterior ao cursor usando as funções internas do uLisp e roteia a saída para o minibuffer ou =*REPL*=.
+- *Realce de Sintaxe Básico:* Manutenção do highlight de fechamento de parênteses atual, adaptado para a nova estrutura de dados do buffer.
+
+*** 3.2. Funcionalidades Excluídas do MVP (Escopo Futuro)
+- I/O de Arquivos no SD Card (=C-x C-f=, =C-x C-s=).
+- Divisão de tela (Split-screen / Multiple Windows).
+- Syntax Highlighting avançado (coloração de palavras reservadas).
+
+---
+
+** 4. ROADMAP DE IMPLEMENTAÇÃO TÉCNICA
+
+O desenvolvimento será dividido em 6 fases cirúrgicas. Cada fase deve ser compilada e validada no hardware antes de prosseguir.
+
+*** FASE 1: Abstração de Teclado e Captura de Modificadores
+*Objetivo:* Permitir que o sistema reconheça "Chords" (ex: =Ctrl+X=) sem interferir na digitação padrão.
+- *Alvo no Código:* Refatoração de =decodeKey()= e =ProcessKey()=.
+- *Especificação Técnica:*
+  * Modificar a captura de =M5Cardputer.Keyboard.keysState()= para extrair =status.ctrl= e =status.alt=.
+  * Alterar o retorno de =decodeKey()= de =char= para =uint16_t=. O byte baixo representará o caractere ASCII, e o byte alto representará a bitmask de modificadores (ex: =0x0100= para =CTRL=).
+  * Atualizar o buffer circular atual de entrada apenas para lidar com o input da porta Serial (preservando o REPL via USB).
+
+*** FASE 2: Estrutura de Dados do Editor (C++ Heap)
+*Objetivo:* Implementar o armazenamento de texto fora do Workspace do uLisp.
+- *Alvo no Código:* Novas structs e classes globais.
+- *Especificação Técnica:*
+  * Implementar a classe =GapBuffer= com os atributos: =char* buffer=, =size_t gap_start=, =size_t gap_end=, =size_t total_size=.
+  * Adicionar métodos O(1): =insertChar(char)=, =deleteChar()=, =moveCursorForward()=, =moveCursorBackward()=.
+  * Criar a struct =EditorBuffer= contendo: instância de =GapBuffer=, =uint16_t cursor_x=, =uint16_t cursor_y=, =uint16_t scroll_offset=, e =char name[16]=.
+  * Instanciar uma lista duplamente encadeada para gerenciar os buffers abertos e um ponteiro =EditorBuffer* active_buffer=.
+
+*** FASE 3: Motor de Renderização (Display Engine)
+*Objetivo:* Substituir o sistema de TTY atual (=Display()=, =ScrollBuf=) pelo renderizador do Emacs.
+- *Alvo no Código:* Substituição de =PlotChar()= e =ScrollDisplay()=. Criação de =renderEditor()=.
+- *Especificação Técnica:*
+  * Desenvolver a função =renderEditor(EditorBuffer* buf)= que itera linearmente pelo =GapBuffer= (ignorando a região do gap) e mapeia os caracteres para a malha da tela (=Columns= x =Lines-2=).
+  * Implementar a renderização estática da *Modeline* na penúltima linha utilizando =tft.fillRect()= com cores invertidas, formatando a string: =U:--- [Nome do Buffer]  Free: [Freespace]=.
+  * Transpor a lógica da função =Highlight()= (realce de parênteses) para buscar o caractere correspondente diretamente no =GapBuffer= antes da renderização.
+
+*** FASE 4: Máquina de Estados e Multiplexação do Loop
+*Objetivo:* Assumir o controle da tela no Cardputer, enquanto mantém a porta Serial livre para o comportamento clássico do uLisp.
+- *Alvo no Código:* Alteração em =loop()=, =repl()= e =gserial()=.
+- *Especificação Técnica:*
+  * Introduzir um estado global de UI (=enum UIState { EMACS_MODE, REPL_BLOCKING }=).
+  * Criar =emacs_loop()= que será chamado no =loop()= principal. Ele faz o /polling/ do teclado físico e alimenta o =GapBuffer= do =active_buffer=.
+  * Se =Serial.available()= for verdadeiro, os dados da USB continuam sendo roteados para o buffer de entrada legado, garantindo que o uLisp não perceba a mudança quando operado remotamente.
+  * Implementar a interceptação de comandos compostos (ex: se =CTRL_MASK | 'x'= for recebido, entra em estado de espera do próximo caractere para definir a ação).
+
+*** FASE 5: Ponte Lisp (Zero-Copy Eval Bridge)
+*Objetivo:* Permitir que o código no =*scratch*= seja avaliado sem copiar strings para a memória do Lisp.
+- *Alvo no Código:* Implementação de novas streams (=gfun_t=, =pfun_t=).
+- *Especificação Técnica:*
+  * Criar a função =int gfun_emacs_buffer()=, que mantém um índice estático e retorna caracteres do =GapBuffer= atual sequencialmente, interrompendo quando atingir o cursor ou S-expression balanceada.
+  * Criar a função =void pfun_emacs_minibuffer(char c)= e =void pfun_emacs_repl(char c)=, para rotear os comandos de impressão (=printobject=) da avaliação.
+  * Vincular o comando do teclado (ex: =C-x C-e=) para capturar a posição do cursor, ajustar o índice da =gfun_emacs_buffer=, chamar =eval(readmain(gfun_emacs_buffer), env)=, e tratar exceções com o =setjmp= nativo do Lisp para evitar /Core Panics/.
+
+*** FASE 6: Gerenciamento do Minibuffer e Conclusão do MVP
+*Objetivo:* Permitir troca dinâmica de contexto e interação por comandos.
+- *Alvo no Código:* Lógica do minibuffer e comando de troca de buffers.
+- *Especificação Técnica:*
+  * Ao invocar =C-x b=, o foco do teclado desce para a linha =N-1= (Minibuffer).
+  * O input do teclado é redirecionado para um pequeno array estático de caracteres (o prompt do minibuffer).
+  * Ao capturar =Enter=, iterar sobre a lista encadeada de =EditorBuffer=. Se houver /match/ com o nome, alterar o ponteiro =active_buffer= e chamar =renderEditor()=.
+
+---
+/Fim do Documento de Planejamento. O desenvolvimento deve ser retomado a partir da FASE 1.
